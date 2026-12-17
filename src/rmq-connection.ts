@@ -84,6 +84,22 @@ interface ConsumerRegistration {
 type MessageHandler = (msg: DeliveredMessage) => void;
 type MethodWaiter = { resolve: (args: Buffer) => void; reject: (err: Error) => void };
 
+// Method responses a broker can send immediately after a request. They may
+// arrive before waitForMethod() is called (e.g. Connection.Start is sent as
+// soon as the protocol header is received), so buffer them per method key.
+const BUFFERABLE_METHODS = new Set<string>([
+  `${CLASS_CONNECTION}:${CONNECTION_START}`,
+  `${CLASS_CONNECTION}:${CONNECTION_TUNE}`,
+  `${CLASS_CONNECTION}:${CONNECTION_OPEN_OK}`,
+  `${CLASS_CONNECTION}:${CONNECTION_CLOSE_OK}`,
+  `${CLASS_CHANNEL}:${CHANNEL_OPEN_OK}`,
+  `${CLASS_CHANNEL}:${CHANNEL_CLOSE_OK}`,
+  `${CLASS_QUEUE}:${QUEUE_DECLARE_OK}`,
+  `${CLASS_BASIC}:${BASIC_QOS_OK}`,
+  `${CLASS_BASIC}:${BASIC_CONSUME_OK}`,
+  `${CLASS_BASIC}:${BASIC_CANCEL_OK}`,
+]);
+
 export class RmqConnection {
   private socket: ReturnType<typeof Bun.connect> | null = null;
   private decoder = new AmqpDecoder();
@@ -97,6 +113,7 @@ export class RmqConnection {
   private lastHeartbeat = Date.now();
   
   private methodWaiters: Map<string, MethodWaiter> = new Map();
+  private queuedMethodResponses: Map<string, Buffer> = new Map();
   private consumers: Map<string, MessageHandler> = new Map();
   private consumerRegistrations: Map<string, ConsumerRegistration> = new Map();
   private pendingMessages: Map<string, PendingMessage> = new Map();
@@ -229,6 +246,12 @@ export class RmqConnection {
       waiter.resolve(method.args);
       return;
     }
+
+    if (BUFFERABLE_METHODS.has(key)) {
+      // Response arrived before the matching waitForMethod() call.
+      this.queuedMethodResponses.set(key, method.args);
+      return;
+    }
     
     if (method.classId === CLASS_BASIC && method.methodId === BASIC_DELIVER) {
       const deliver = AmqpDecoder.parseBasicDeliver(method.args);
@@ -333,6 +356,7 @@ export class RmqConnection {
       try {
         this.decoder = new AmqpDecoder();
         this.methodWaiters.clear();
+        this.queuedMethodResponses.clear();
         this.pendingMessages.clear();
         
         await this.connect();
@@ -350,9 +374,14 @@ export class RmqConnection {
   }
 
   private waitForMethod(classId: number, methodId: number, timeout = 30000): Promise<Buffer> {
+    const key = `${classId}:${methodId}`;
+    const queued = this.queuedMethodResponses.get(key);
+    if (queued) {
+      this.queuedMethodResponses.delete(key);
+      return Promise.resolve(queued);
+    }
+
     return new Promise((resolve, reject) => {
-      const key = `${classId}:${methodId}`;
-      
       const timer = setTimeout(() => {
         this.methodWaiters.delete(key);
         reject(new Error(`Timeout waiting for method ${classId}.${methodId}`));
@@ -604,6 +633,7 @@ export class RmqConnection {
     
     this.consumers.clear();
     this.methodWaiters.clear();
+    this.queuedMethodResponses.clear();
     this.pendingMessages.clear();
     
     (this.socket as any)?.end();
